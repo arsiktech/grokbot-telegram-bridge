@@ -1,0 +1,32 @@
+name = "telegram-grok-bridge"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+[vars]
+# Your Grok Bot webhook routine URL (the routine that receives Telegram messages).
+GROK_WEBHOOK_URL = "https://<your-grok-bot-routine-webhook-url>"
+# Optional: separate routine for group @mentions. Defaults to GROK_WEBHOOK_URL.
+# GROUP_WEBHOOK_URL = "https://<your-group-routine-webhook-url>"
+# Comma-separated group chat IDs the bot may listen to (negative numbers). Leave empty for DM-only.
+ALLOWED_GROUP_IDS = ""
+# Your bot's username without @, and its numeric id (used to detect mentions and replies).
+BOT_USERNAME = "<your_bot_username>"
+BOT_USER_ID = "<your_bot_numeric_id>"
+
+# Rolling group memory (messages, polls, votes, reactions) in a SQLite-backed Durable Object.
+[[durable_objects.bindings]]
+name = "BRIDGE_STATE"
+class_name = "BridgeState"
+
+[[migrations]]
+tag = "v1-bridge-state"
+new_sqlite_classes = ["BridgeState"]
+
+# Secrets: set each with `npx wrangler secret put <NAME>`, never put them in this file.
+#   TELEGRAM_BOT_TOKEN     token from @BotFather
+#   TG_WEBHOOK_SECRET      random string; Telegram sends it back on every webhook call
+#   REPLY_KEY              random string; Grok Bot uses it to call /reply, /tg/<method>, /group-state
+#   GROK_WEBHOOK_SECRET    secret of your Grok Bot webhook routine
+#   ALLOWED_USER_ID        your numeric Telegram user id (the only DM user)
+#   GROUP_WEBHOOK_SECRET   only if GROUP_WEBHOOK_URL is set

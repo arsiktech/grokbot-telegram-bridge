@@ -92,3 +92,37 @@ test("reply_markup passes through; sync-webhook keeps secret", async () => {
     assert.ok(set.body.allowed_updates.includes("poll_answer"));
   } finally { s.restore(); }
 });
+
+const NEW_SUPERGROUP = -100222;
+
+test("migrate_from_chat_id aliases a new supergroup to an allowlisted group", async () => {
+  const s = setup();
+  try {
+    await s.tgPost({ update_id: 20, message: { message_id: 20, date: 20, chat: { id: NEW_SUPERGROUP, type: "supergroup" }, from: { id: 5 }, migrate_from_chat_id: GROUP } });
+    await s.tgPost({ update_id: 21, message: { message_id: 21, date: 21, chat: { id: NEW_SUPERGROUP, type: "supergroup" }, from: { id: 5, first_name: "A" }, text: "@example_bot status?" } });
+    assert.equal(s.wakes(), 1);
+    const reply = await s.req(new Request("https://w.example/reply", { method: "POST", headers: { authorization: "Bearer k" }, body: JSON.stringify({ chat_id: NEW_SUPERGROUP, text: "ok" }) }));
+    assert.equal(reply.status, 200);
+    assert.equal(String(s.calls.filter((c) => c.url.endsWith("/sendMessage")).at(-1)!.body.chat_id), String(NEW_SUPERGROUP));
+  } finally { s.restore(); }
+});
+
+test("migrate_to_chat_id on an allowlisted group aliases the new supergroup", async () => {
+  const s = setup();
+  try {
+    await s.tgPost({ update_id: 22, message: { message_id: 22, date: 22, chat: { id: GROUP, type: "group" }, from: { id: 5 }, migrate_to_chat_id: NEW_SUPERGROUP } });
+    await s.tgPost({ update_id: 23, message: { message_id: 23, date: 23, chat: { id: NEW_SUPERGROUP, type: "supergroup" }, from: { id: 5, first_name: "A" }, text: "@example_bot status?" } });
+    assert.equal(s.wakes(), 1);
+  } finally { s.restore(); }
+});
+
+test("migration from a group that is not allowlisted does not open the new supergroup", async () => {
+  const s = setup();
+  try {
+    await s.tgPost({ update_id: 24, message: { message_id: 24, date: 24, chat: { id: -100999, type: "supergroup" }, from: { id: 5 }, migrate_from_chat_id: -888 } });
+    await s.tgPost({ update_id: 25, message: { message_id: 25, date: 25, chat: { id: -100999, type: "supergroup" }, from: { id: 5, first_name: "A" }, text: "@example_bot status?" } });
+    assert.equal(s.wakes(), 0);
+    const reply = await s.req(new Request("https://w.example/reply", { method: "POST", headers: { authorization: "Bearer k" }, body: JSON.stringify({ chat_id: -100999, text: "no" }) }));
+    assert.equal(reply.status, 403);
+  } finally { s.restore(); }
+});

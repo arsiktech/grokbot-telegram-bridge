@@ -196,15 +196,74 @@ function forwardToGroup(env: Env, ctx: ExecutionContext, payload: Record<string,
 
 // ---------------- Groups ----------------
 
+function allowedGroupIdList(env: Env): string[] {
+  return String(env.ALLOWED_GROUP_IDS ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+}
+
 export function isAllowedGroup(chatId: unknown, env: Env): boolean {
   if (chatId === undefined || chatId === null) return false;
-  return String(env.ALLOWED_GROUP_IDS ?? "").split(",").map((x) => x.trim()).filter(Boolean).includes(String(chatId).trim());
+  return allowedGroupIdList(env).includes(String(chatId).trim());
 }
 
 function isAllowedChat(chatId: unknown, env: Env): boolean {
   if (chatId === undefined || chatId === null) return false;
   if (env.ALLOWED_USER_ID && String(chatId) === String(env.ALLOWED_USER_ID)) return true;
   return isAllowedGroup(chatId, env);
+}
+
+/**
+ * Upgrading a Telegram group to a supergroup changes its chat id to a -100... id.
+ * Keep the old id in ALLOWED_GROUP_IDS. When Telegram sends migrate_to_chat_id
+ * or migrate_from_chat_id, the new id is stored as an alias in BRIDGE_STATE.
+ * If that service message was missed, add the new -100... id to ALLOWED_GROUP_IDS and redeploy.
+ */
+async function migrationSource(env: Env, chatId: unknown): Promise<string | null> {
+  if (chatId === undefined || chatId === null || !env.BRIDGE_STATE) return null;
+  try {
+    const out = await stateCall(env, "/gm/migrate-get", { chat_id: String(chatId).trim() });
+    if (out?.from_chat_id === undefined || out?.from_chat_id === null) return null;
+    const source = String(out.from_chat_id).trim();
+    return allowedGroupIdList(env).includes(source) ? source : null;
+  } catch {
+    return null;
+  }
+}
+
+async function isAllowedGroupResolved(chatId: unknown, env: Env): Promise<boolean> {
+  if (isAllowedGroup(chatId, env)) return true;
+  return (await migrationSource(env, chatId)) !== null;
+}
+
+async function isAllowedChatResolved(chatId: unknown, env: Env): Promise<boolean> {
+  if (chatId === undefined || chatId === null) return false;
+  if (env.ALLOWED_USER_ID && String(chatId) === String(env.ALLOWED_USER_ID)) return true;
+  return isAllowedGroupResolved(chatId, env);
+}
+
+async function recordGroupMigration(env: Env, oldId: unknown, newId: unknown): Promise<void> {
+  if (oldId === undefined || oldId === null || newId === undefined || newId === null) return;
+  const from = String(oldId).trim();
+  const to = String(newId).trim();
+  if (!from || !to || from === to || !isAllowedGroup(from, env)) return;
+  console.log(JSON.stringify({ evt: "group_migrated", from_chat_id: from, to_chat_id: to }));
+  if (!env.BRIDGE_STATE) return;
+  try {
+    await stateCall(env, "/gm/migrate", { from_chat_id: from, to_chat_id: to });
+  } catch {
+    console.error("group migration alias write failed");
+  }
+}
+
+async function noteGroupMigration(env: Env, msg: any): Promise<void> {
+  if (!msg?.chat) return;
+  // Old basic group: service message carries migrate_to_chat_id = new supergroup id.
+  if (msg.migrate_to_chat_id !== undefined && msg.migrate_to_chat_id !== null) {
+    await recordGroupMigration(env, msg.chat.id, msg.migrate_to_chat_id);
+  }
+  // New supergroup: service message carries migrate_from_chat_id = old group id.
+  if (msg.migrate_from_chat_id !== undefined && msg.migrate_from_chat_id !== null) {
+    await recordGroupMigration(env, msg.migrate_from_chat_id, msg.chat.id);
+  }
 }
 
 const isGroupChat = (chat: any): boolean => chat?.type === "group" || chat?.type === "supergroup";
@@ -330,7 +389,7 @@ async function rememberGroupMessage(env: Env, updateType: string, msg: any): Pro
 
 /** Bots never receive their own messages, so remember what the bot sends to a group from the API response. */
 async function rememberBotSend(env: Env, result: any): Promise<void> {
-  if (!result?.chat || !isGroupChat(result.chat) || !isAllowedGroup(result.chat.id, env)) return;
+  if (!result?.chat || !isGroupChat(result.chat) || !(await isAllowedGroupResolved(result.chat.id, env))) return;
   await rememberGroupMessage(env, "message", result);
 }
 
@@ -395,6 +454,17 @@ export class BridgeState {
       await s.put(key, rec);
       return json({ ok: true });
     }
+    if (path === "/gm/migrate") {
+      const from = String(body.from_chat_id ?? "").trim();
+      const to = String(body.to_chat_id ?? "").trim();
+      if (!from || !to) return json({ ok: false, error: "chat ids required" }, 400);
+      await s.put("gmx:" + to, from);
+      return json({ ok: true });
+    }
+    if (path === "/gm/migrate-get") {
+      const from = (await s.get<string>("gmx:" + String(body.chat_id ?? "").trim())) ?? null;
+      return json({ from_chat_id: from });
+    }
     if (path === "/gm/state") {
       const chat = String(body.chat_id);
       const limit = Math.min(Math.max(Number(body.limit) || 50, 1), GROUP_MEMORY_MAX_MESSAGES);
@@ -421,7 +491,7 @@ async function handleGroupState(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url);
   const chatId = (url.searchParams.get("chat_id") ?? "").trim();
   if (!chatId) return json({ ok: false, error: "chat_id required" }, 400);
-  if (!isAllowedGroup(chatId, env)) return json({ ok: false, error: "chat_id not allowed" }, 403);
+  if (!(await isAllowedGroupResolved(chatId, env))) return json({ ok: false, error: "chat_id not allowed" }, 403);
   if (!env.BRIDGE_STATE) return json({ ok: false, error: "state not configured" }, 503);
   const out = await stateCall(env, "/gm/state", { chat_id: chatId, limit: Number(url.searchParams.get("limit") ?? "50") }).catch(() => undefined);
   if (!out) return json({ ok: false, error: "state unavailable" }, 502);
@@ -462,7 +532,7 @@ async function handleTelegram(req: Request, env: Env, ctx: ExecutionContext): Pr
     const mr = update.message_reaction;
     if (isGroupChat(mr?.chat)) {
       const actor = mr.user ?? mr.actor_chat;
-      if (isAllowedGroup(mr.chat.id, env) && actor?.id !== undefined) {
+      if ((await isAllowedGroupResolved(mr.chat.id, env)) && actor?.id !== undefined) {
         ctx.waitUntil(remember(env, "/gm/reaction", {
           chat_id: mr.chat.id, message_id: mr.message_id, user_id: actor.id,
           username: actor.username, first_name: actor.first_name ?? actor.title, new_reaction: reactionList(mr.new_reaction),
@@ -491,7 +561,7 @@ async function handleTelegram(req: Request, env: Env, ctx: ExecutionContext): Pr
       callback_data: cq?.data, summary: "[button: " + String(cq?.data ?? "").slice(0, 60) + "]",
     });
     if (isGroupChat(chat)) {
-      if (isAllowedGroup(chat.id, env)) forwardToGroup(env, ctx, { ...payload, ...groupMeta(chat) });
+      if (await isAllowedGroupResolved(chat.id, env)) forwardToGroup(env, ctx, { ...payload, ...groupMeta(chat) });
     } else if (env.ALLOWED_USER_ID && String(cq?.from?.id) === String(env.ALLOWED_USER_ID)) {
       forwardToGrok(env, ctx, payload.chat_id, payload);
     }
@@ -503,7 +573,8 @@ async function handleTelegram(req: Request, env: Env, ctx: ExecutionContext): Pr
   if (!msg) return ok;
 
   if (isGroupChat(msg.chat)) {
-    if (!isAllowedGroup(msg.chat.id, env)) return ok;
+    await noteGroupMigration(env, msg);
+    if (!(await isAllowedGroupResolved(msg.chat.id, env))) return ok;
     ctx.waitUntil(rememberGroupMessage(env, updateType!, msg));
     if (!msg.from || !isAddressedToBot(msg, env)) return ok;
     forwardToGroup(env, ctx, { ...normalizeMessage(update.update_id, updateType!, msg), ...groupMeta(msg.chat) });
@@ -531,9 +602,9 @@ async function handleReply(req: Request, env: Env): Promise<Response> {
   const body: any = await req.json().catch(() => undefined);
   if (!body) return json({ ok: false, error: "invalid json" }, 400);
   if (typeof body.text !== "string" || body.text.trim() === "") return json({ ok: false, error: "text required" }, 400);
-  if (!isAllowedChat(body.chat_id, env)) return json({ ok: false, error: "chat_id not allowed" }, 403);
+  if (!(await isAllowedChatResolved(body.chat_id, env))) return json({ ok: false, error: "chat_id not allowed" }, 403);
   if (!env.TELEGRAM_BOT_TOKEN) return json({ ok: false, error: "bot token not configured" }, 503);
-  const chatId = isAllowedGroup(body.chat_id, env) ? String(body.chat_id) : String(env.ALLOWED_USER_ID);
+  const chatId = (await isAllowedGroupResolved(body.chat_id, env)) ? String(body.chat_id) : String(env.ALLOWED_USER_ID);
   const parts = splitText(body.text);
   const messageIds: number[] = [];
   for (let i = 0; i < parts.length; i++) {
@@ -561,9 +632,9 @@ async function handleTgProxy(req: Request, env: Env, method: string): Promise<Re
   if (!env.TELEGRAM_BOT_TOKEN) return json({ ok: false, error: "bot token not configured" }, 503);
   const body: any = await req.json().catch(() => undefined);
   if (!body || typeof body !== "object" || Array.isArray(body)) return json({ ok: false, error: "json object required" }, 400);
-  if (!NO_CHAT_ID_METHODS.has(method) && !isAllowedChat(body.chat_id, env)) return json({ ok: false, error: "chat_id not allowed" }, 403);
+  if (!NO_CHAT_ID_METHODS.has(method) && !(await isAllowedChatResolved(body.chat_id, env))) return json({ ok: false, error: "chat_id not allowed" }, 403);
   const out = { ...body };
-  if (!NO_CHAT_ID_METHODS.has(method)) out.chat_id = isAllowedGroup(body.chat_id, env) ? String(body.chat_id) : String(env.ALLOWED_USER_ID);
+  if (!NO_CHAT_ID_METHODS.has(method)) out.chat_id = (await isAllowedGroupResolved(body.chat_id, env)) ? String(body.chat_id) : String(env.ALLOWED_USER_ID);
   const r = await tg(env, method, out).catch(() => undefined);
   if (!r) return json({ ok: false, error: "telegram unreachable" }, 502);
   const j: any = await r.json().catch(() => ({ ok: false }));

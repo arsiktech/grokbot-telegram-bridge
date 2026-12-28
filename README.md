@@ -36,6 +36,8 @@ A small Cloudflare Worker that connects a Telegram bot to a Grok Bot webhook rou
    ```
 7. **Groups (optional).** Add the bot to a group, get the group's negative chat id, put it in `ALLOWED_GROUP_IDS`, and redeploy.
 
+   Upgrading a Telegram group to a supergroup changes its chat id. The new id starts with `-100`. If the bot stops seeing an allowlisted group after that upgrade, add the new `-100...` id to `ALLOWED_GROUP_IDS` and redeploy. When Telegram delivers the migration service message (`migrate_to_chat_id` in the old group, or `migrate_from_chat_id` in the new supergroup) and the old id is already allowlisted, the Worker stores the new id as an alias and keeps accepting that group. If that service message was missed, add the new id yourself.
+
 ## Endpoints
 
 | Endpoint | Auth | Purpose |
